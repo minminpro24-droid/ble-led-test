@@ -1,0 +1,225 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+
+void main() {
+  FlutterBluePlus.set"LogLevel(LogLevel.verbose, color: true);
+  runApp(const FlutterBlueApp());
+}
+
+class FlutterBlueApp extends StatefulWidget {
+  const FlutterBlueApp({Key? key}) : super(key: key);
+
+  @override
+  State<FlutterBlueApp> createState() => _FlutterBlueAppState();
+}
+
+class _FlutterBlueAppState extends State<FlutterBlueApp> {
+  List<BluetoothDevice> _devices = [];
+  BluetoothDevice? _connectedDevice;
+  BluetoothCharacteristic? _writeCharacteristic;
+
+  final String SERVICE_UUID = "0000FFE0-0000-1000-8000-00805F9B34FB";
+  final String CHARACTERISTIC_UUID = "0000FFE1-0000-1000-8000-00805F9B34FB";
+
+  @override
+  void initState() {
+    super.initState();
+    _startScan();
+  }
+
+  Future<void> _startScan() async {
+    // Check if Bluetooth is supported
+    if (await FlutterBluePlus.isSupported == false) {
+      _showMessage("Bluetooth not supported by this device");
+      return;
+    }
+
+    // Listen for Bluetooth adapter state changes
+    var subscription = FlutterBluePlus.adapterState.listen((BluetoothAdapterState state) {
+      if (state == BluetoothAdapterState.on) {
+        _showMessage("Bluetooth is ON");
+        _scanForDevices();
+      } else {
+        _showMessage("Bluetooth is OFF");
+        setState(() {
+          _devices = [];
+          _connectedDevice = null;
+          _writeCharacteristic = null;
+        });
+      }
+    });
+
+    // Turn on Bluetooth if possible (Android only)
+    if (Platform.isAndroid) {
+      await FlutterBluePlus.turnOn();
+    }
+
+    // Ensure permissions are granted
+    await FlutterBluePlus.adapterState.where((val) => val == BluetoothAdapterState.on).first;
+  }
+
+  Future<void> _scanForDevices() async {
+    _showMessage("Scanning for devices...");
+    setState(() {
+      _devices = [];
+    });
+
+    // Start scanning
+    FlutterBluePlus.startScan(timeout: const Duration(seconds: 10));
+
+    // Listen to scan results
+    FlutterBluePlus.onScanResults.listen((results) {
+      for (ScanResult r in results) {
+        if (!_devices.contains(r.device) && r.device.platformName == "LEDDMX") {
+          setState(() {
+            _devices.add(r.device);
+          });
+        }
+      }
+    }, onError: (e) => _showMessage("Scan Error: $e"));
+
+    // Stop scanning after timeout
+    await FlutterBluePlus.isScanning.where((val) => val == false).first;
+    _showMessage("Scan complete.");
+  }
+
+  Future<void> _connectToDevice(BluetoothDevice device) async {
+    _showMessage("Connecting to ${device.platformName}...");
+    try {
+      await device.connect();
+      _showMessage("Connected to ${device.platformName}");
+      setState(() {
+        _connectedDevice = device;
+      });
+
+      // Discover services
+      List<BluetoothService> services = await device.discoverServices();
+      for (var service in services) {
+        if (service.uuid.str.toUpperCase() == SERVICE_UUID) {
+          for (var characteristic in service.characteristics) {
+            if (characteristic.uuid.str.toUpperCase() == CHARACTERISTIC_UUID) {
+              setState(() {
+                _writeCharacteristic = characteristic;
+              });
+              _showMessage("Found write characteristic: ${characteristic.uuid.str}");
+              break;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      _showMessage("Connection Error: $e");
+      setState(() {
+        _connectedDevice = null;
+        _writeCharacteristic = null;
+      });
+    }
+  }
+
+  Future<void> _disconnectDevice() async {
+    if (_connectedDevice != null) {
+      _showMessage("Disconnecting from ${_connectedDevice!.platformName}...");
+      await _connectedDevice!.disconnect();
+      _showMessage("Disconnected.");
+      setState(() {
+        _connectedDevice = null;
+        _writeCharacteristic = null;
+      });
+    }
+  }
+
+  Future<void> _sendColorCommand(List<int> hexBytes) async {
+    if (_writeCharacteristic == null) {
+      _showMessage("Write characteristic not found or not connected.");
+      return;
+    }
+    try {
+      await _writeCharacteristic!.write(hexBytes, withoutResponse: false);
+      _showMessage("Command sent: ${hexBytes.map((e) => e.toRadixString(16).padLeft(2, '0')).join(' ')}");
+    } catch (e) {
+      _showMessage("Error sending command: $e");
+    }
+  }
+
+  void _showMessage(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+    print(message);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'BLE LED Controller',
+      home: Scaffold(
+        appBar: AppBar(
+          title: const Text('BLE LED Controller'),
+        ),
+        body: Padding(
+          padding: const EdgeInsets.all(16.0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ElevatedButton(
+                onPressed: _startScan,
+                child: const Text('Scan for Devices'),
+              ),
+              const SizedBox(height: 20),
+              Text('Found Devices:', style: Theme.of(context).textTheme.headlineSmall),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: _devices.length,
+                  itemBuilder: (context, index) {
+                    BluetoothDevice device = _devices[index];
+                    return ListTile(
+                      title: Text(device.platformName.isEmpty ? 'Unknown Device' : device.platformName),
+                      subtitle: Text(device.remoteId.str),
+                      trailing: _connectedDevice == device
+                          ? const Icon(Icons.bluetooth_connected)
+                          : ElevatedButton(
+                              onPressed: () => _connectToDevice(device),
+                              child: const Text('Connect'),
+                            ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 20),
+              if (_connectedDevice != null) ...[
+                Text('Connected to: ${_connectedDevice!.platformName}', style: Theme.of(context).textTheme.headlineSmall),
+                ElevatedButton(
+                  onPressed: _disconnectDevice,
+                  child: const Text('Disconnect'),
+                ),
+                const SizedBox(height: 20),
+                Text('Send Color Command:', style: Theme.of(context).textTheme.headlineSmall),
+                Row(
+                  children: [
+                    ElevatedButton(
+                      onPressed: () => _sendColorCommand([0x7E, 0x04, 0x04, 0x00, 0x01, 0xFF, 0x00, 0x00, 0xEF]), // Red
+                      child: const Text('Red'),
+                    ),
+                    const SizedBox(width: 10),
+                    ElevatedButton(
+                      onPressed: () => _sendColorCommand([0x7E, 0x04, 0x04, 0x00, 0x01, 0x00, 0xFF, 0x00, 0xEF]), // Green
+                      child: const Text('Green'),
+                    ),
+                    const SizedBox(width: 10),
+                    ElevatedButton(
+                      onPressed: () => _sendColorCommand([0x7E, 0x04, 0x04, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xEF]), // Blue
+                      child: const Text('Blue'),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
